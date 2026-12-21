@@ -1,6 +1,10 @@
 package utils
 
-import "testing"
+import (
+	"fmt"
+	"sync"
+	"testing"
+)
 
 // CN must behave like shadcn's cn(): the classes it keeps come out in the
 // order they went in, so merging over an already merged string is a no-op. The
@@ -182,5 +186,70 @@ func TestCNClsxInputs(t *testing.T) {
 	}
 	if got := CN("p-2", map[string]bool{"p-4": true}); got != "p-4" {
 		t.Errorf("CN conditional conflict = %q, want %q", got, "p-4")
+	}
+}
+
+func TestCNCacheBoundedAndConcurrent(t *testing.T) {
+	cnCache.mu.Lock()
+	clear(cnCache.entries)
+	cnCache.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 700 {
+				cls := fmt.Sprintf("flex p-2 text-sm custom-%d-%d", worker, i)
+				got := CN("inline-flex items-center", cls, "p-4")
+				if got == "" {
+					t.Errorf("unexpected empty result")
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	cnCache.mu.RLock()
+	size := len(cnCache.entries)
+	cnCache.mu.RUnlock()
+	if size > cnCacheMaxEntries {
+		t.Fatalf("cnCache size = %d, exceeds max %d", size, cnCacheMaxEntries)
+	}
+}
+
+func BenchmarkCNButtonCacheHit(b *testing.B) {
+	base := "cn-button inline-flex items-center justify-center whitespace-nowrap transition-all disabled:pointer-events-none disabled:opacity-50 shrink-0 outline-none select-none"
+	variant := "cn-button-variant-outline border bg-background shadow-xs hover:bg-accent hover:text-accent-foreground"
+	size := "cn-button-size-lg h-10 rounded-md px-6"
+	extra := "w-10 gap-2 px-0 lg:w-auto lg:px-3"
+
+	// Warm the cache.
+	_ = CN(base, variant, size, extra)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if got := CN(base, variant, size, extra); got == "" {
+				b.Fatal("empty")
+			}
+		}
+	})
+}
+
+func BenchmarkCNUncachedCompute(b *testing.B) {
+	base := "cn-button inline-flex items-center justify-center whitespace-nowrap transition-all disabled:pointer-events-none disabled:opacity-50 shrink-0 outline-none select-none"
+	variant := "cn-button-variant-outline border bg-background shadow-xs hover:bg-accent hover:text-accent-foreground"
+	size := "cn-button-size-lg h-10 rounded-md px-6"
+	extra := "w-10 gap-2 px-0 lg:w-auto lg:px-3"
+	args := []any{base, variant, size, extra}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if got := computeCN(args); got == "" {
+			b.Fatal("empty")
+		}
 	}
 }

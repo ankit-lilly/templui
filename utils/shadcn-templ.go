@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/a-h/templ"
@@ -117,19 +118,131 @@ func twReorder(input, merged string) string {
 	return strings.Join(ordered, " ")
 }
 
+const (
+	cnCacheMaxEntries  = 4096
+	cnCacheMaxKeyBytes = 4096
+)
+
+var cnCache = struct {
+	mu      sync.RWMutex
+	entries map[string]string
+}{
+	entries: make(map[string]string, 256),
+}
+
 // CN is the cn() pendant of shadcn's lib/utils, twMerge(clsx(...inputs)):
 // it flattens clsx-style inputs - strings, string slices, nested []any and
 // map[string]bool conditionals (false and empty values drop out) - then
 // resolves Tailwind conflicts with the last class winning, in input order.
+//
+// Results are memoized in a bounded concurrent cache because component class
+// combinations are overwhelmingly static across HTTP requests.
 func CN(classes ...any) string {
+	var stackBuf [1024]byte
+	key := stackBuf[:0]
+	fast := true
+	for _, v := range classes {
+		switch t := v.(type) {
+		case nil:
+		case string:
+			if t != "" {
+				if len(key) > 0 {
+					key = append(key, 0)
+				}
+				key = append(key, t...)
+			}
+		default:
+			fast = false
+		}
+		if !fast {
+			break
+		}
+	}
+	if !fast {
+		key = appendCNKey(stackBuf[:0], classes)
+	}
+	if len(key) == 0 {
+		return ""
+	}
+
+	cnCache.mu.RLock()
+	if cached, ok := cnCache.entries[string(key)]; ok {
+		cnCache.mu.RUnlock()
+		return cached
+	}
+	cnCache.mu.RUnlock()
+
+	out := computeCN(classes)
+	if len(key) <= cnCacheMaxKeyBytes {
+		cnCache.mu.Lock()
+		if len(cnCache.entries) >= cnCacheMaxEntries {
+			clear(cnCache.entries)
+		}
+		cnCache.entries[string(key)] = out
+		cnCache.mu.Unlock()
+	}
+	return out
+}
+
+func computeCN(classes []any) string {
 	flat := flattenClasses(classes)
+	if len(flat) == 0 {
+		return ""
+	}
 	merged := make([]string, len(flat))
 	for i, c := range flat {
-		merged[i] = twMapTokens(twV4Var.ReplaceAllString(c, "-[var($1)]"), twImportantToV3)
+		if strings.Contains(c, "-(--") {
+			c = twV4Var.ReplaceAllString(c, "-[var($1)]")
+		}
+		merged[i] = twMapTokens(c, twImportantToV3)
 	}
 	input := strings.Join(merged, " ")
 	out := twMapTokens(twReorder(input, twmerge.Merge(merged...)), twImportantToV4)
-	return twV3Var.ReplaceAllString(out, "-($1)")
+	if strings.Contains(out, "-[var(--") {
+		out = twV3Var.ReplaceAllString(out, "-($1)")
+	}
+	return out
+}
+
+func appendCNKey(dst []byte, values []any) []byte {
+	for _, v := range values {
+		switch t := v.(type) {
+		case nil:
+		case string:
+			if t != "" {
+				if len(dst) > 0 {
+					dst = append(dst, 0)
+				}
+				dst = append(dst, t...)
+			}
+		case []string:
+			for _, c := range t {
+				if c != "" {
+					if len(dst) > 0 {
+						dst = append(dst, 0)
+					}
+					dst = append(dst, c...)
+				}
+			}
+		case []any:
+			dst = appendCNKey(dst, t)
+		case map[string]bool:
+			keys := make([]string, 0, len(t))
+			for c, on := range t {
+				if on && c != "" {
+					keys = append(keys, c)
+				}
+			}
+			slices.Sort(keys)
+			for _, c := range keys {
+				if len(dst) > 0 {
+					dst = append(dst, 0)
+				}
+				dst = append(dst, c...)
+			}
+		}
+	}
+	return dst
 }
 
 // flattenClasses is the clsx flattening: the object form is sorted for a
